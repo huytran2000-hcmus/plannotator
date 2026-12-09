@@ -138,6 +138,7 @@ const DIFF_ENTRIES_JSON = JSON.stringify([
 function gitlabRuntime(opts: {
   rawDiffs: { stdout?: string; stderr?: string; exitCode: number };
   diffs?: { stdout?: string; stderr?: string; exitCode: number };
+  changes?: { stdout?: string; stderr?: string; exitCode: number };
 }): { runtime: PRRuntime; calls: string[] } {
   const calls: string[] = [];
   const metadata = JSON.stringify({
@@ -158,6 +159,9 @@ function gitlabRuntime(opts: {
       if (endpoint.includes("/diffs?per_page=100")) {
         return { stdout: opts.diffs?.stdout ?? "", stderr: opts.diffs?.stderr ?? "", exitCode: opts.diffs?.exitCode ?? 1 };
       }
+      if (endpoint.endsWith("/changes")) {
+        return { stdout: opts.changes?.stdout ?? "", stderr: opts.changes?.stderr ?? "", exitCode: opts.changes?.exitCode ?? 1 };
+      }
       if (/merge_requests\/\d+$/.test(endpoint)) {
         return { stdout: metadata, stderr: "", exitCode: 0 };
       }
@@ -171,6 +175,90 @@ function gitlabRuntime(opts: {
 }
 
 describe("fetchGlMR raw_diffs fallback", () => {
+  test("GitLab 13 changes reconstruct the patch on a self-hosted instance", async () => {
+    const { runtime, calls } = gitlabRuntime({
+      rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
+      diffs: { exitCode: 1, stderr: "glab: 404 Not Found (HTTP 404)" },
+      changes: { exitCode: 0, stdout: JSON.stringify({ changes: JSON.parse(DIFF_ENTRIES_JSON), overflow: false }) },
+    });
+    const result = await fetchGlMR(runtime, { ...REF, host: "gitlab.example.com" });
+    expect(result.rawPatch).toContain("diff --git a/src/a.ts b/src/a.ts");
+    expect(result.rawPatch).toContain("+new");
+    expect(result.patchIncomplete).not.toBe(true);
+    expect(calls.filter((call) => call.includes("/changes"))).toEqual([
+      "glab api projects/g%2Fp/merge_requests/1/changes --hostname gitlab.example.com",
+    ]);
+  });
+
+  test("legacy overflow marks even populated hunks as incomplete", async () => {
+    const { runtime } = gitlabRuntime({
+      rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
+      diffs: { exitCode: 1, stderr: "404 Not Found" },
+      changes: { exitCode: 0, stdout: JSON.stringify({ changes: JSON.parse(DIFF_ENTRIES_JSON), overflow: true }) },
+    });
+    const result = await fetchGlMR(runtime, REF);
+    expect(result.rawPatch).toContain("+new");
+    expect(result.patchIncomplete).toBe(true);
+  });
+
+  test("legacy withheld content is incomplete even without overflow", async () => {
+    const entries = JSON.parse(DIFF_ENTRIES_JSON);
+    entries[0].diff = "";
+    const { runtime } = gitlabRuntime({
+      rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
+      diffs: { exitCode: 1, stderr: "404 Not Found" },
+      changes: { exitCode: 0, stdout: JSON.stringify({ changes: entries, overflow: false }) },
+    });
+    const warning = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await fetchGlMR(runtime, REF)).patchIncomplete).toBe(true);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  test("invalid legacy responses fail instead of presenting an empty or corrupt review", async () => {
+    for (const stdout of ["not JSON", "null", "[]", "{}", '{"changes":[{}]}', '{"changes":[],"overflow":"false"}']) {
+      const { runtime } = gitlabRuntime({
+        rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
+        diffs: { exitCode: 1, stderr: "404 Not Found" },
+        changes: { exitCode: 0, stdout },
+      });
+      await expect(fetchGlMR(runtime, REF)).rejects.toThrow("changes: invalid changes response");
+    }
+  });
+
+  test("empty legacy changes fail with the existing empty-diff guidance", async () => {
+    const { runtime } = gitlabRuntime({
+      rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
+      diffs: { exitCode: 1, stderr: "404 Not Found" },
+      changes: { exitCode: 0, stdout: '{"changes":[],"overflow":false}' },
+    });
+    await expect(fetchGlMR(runtime, REF)).rejects.toThrow("MR diff is empty");
+  });
+
+  test("legacy failure retains errors from all three endpoints", async () => {
+    const { runtime } = gitlabRuntime({
+      rawDiffs: { exitCode: 1, stderr: "raw unavailable" },
+      diffs: { exitCode: 1, stderr: "404 Not Found" },
+      changes: { exitCode: 1, stderr: "legacy unavailable" },
+    });
+    await expect(fetchGlMR(runtime, REF)).rejects.toThrow(
+      "raw_diffs: raw unavailable; diffs: 404 Not Found; changes: legacy unavailable",
+    );
+  });
+
+  test("auth and server failures do not trigger the legacy endpoint", async () => {
+    for (const stderr of ["401 Unauthorized", "403 Forbidden", "500 Internal Server Error"]) {
+      const { runtime, calls } = gitlabRuntime({
+        rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
+        diffs: { exitCode: 1, stderr },
+      });
+      await expect(fetchGlMR(runtime, REF)).rejects.toThrow(stderr);
+      expect(calls.some((call) => call.includes("/changes"))).toBe(false);
+    }
+  });
+
   test("falls back to the JSON diffs API when raw_diffs is unavailable (older GitLab)", async () => {
     const { runtime, calls } = gitlabRuntime({
       rawDiffs: { exitCode: 1, stderr: "404 Not Found" },
@@ -180,6 +268,7 @@ describe("fetchGlMR raw_diffs fallback", () => {
     expect(result.rawPatch).toContain("diff --git a/src/a.ts b/src/a.ts");
     expect(result.rawPatch).toContain("+new");
     expect(calls.some((c) => c.includes("/diffs?per_page=100"))).toBe(true);
+    expect(calls.some((c) => c.includes("/changes"))).toBe(false);
   });
 
   test("reconstructed renames carry a similarity line so parsers classify them as renames", async () => {
@@ -1034,6 +1123,30 @@ describe("submitGlMRReview positions", () => {
     expect(positions).toEqual([
       { position_type: "text", base_sha: "base", head_sha: "head", start_sha: "start", new_path: "src/keep.ts", old_path: "src/keep.ts", new_line: 3 },
     ]);
+  });
+
+  test("legacy changes preserve renamed paths and both context-line positions", async () => {
+    const { runtime, positions } = positionsRuntime({ stdout: "", stderr: "404 Not Found", exitCode: 1 });
+    const run = runtime.runCommand.bind(runtime);
+    runtime.runCommand = async (command, args) => {
+      if (args[1]?.includes("/diffs?")) return { stdout: "", stderr: "404 Not Found", exitCode: 1 };
+      if (args[1]?.endsWith("/changes")) return {
+        stdout: JSON.stringify({ overflow: false, changes: [{
+          old_path: "src/old-name.ts", new_path: "src/new-name.ts",
+          new_file: false, deleted_file: false, renamed_file: true,
+          diff: "@@ -9,2 +9,3 @@\n nine\n+inserted\n ten\n",
+        }] }),
+        stderr: "", exitCode: 0,
+      };
+      return run(command, args);
+    };
+    const result = await submitGlMRReview(runtime, REF, "head", "comment", "", [
+      { path: "src/new-name.ts", line: 11, side: "RIGHT", body: "renamed context" },
+    ]);
+    expect(result).toEqual({ status: "complete" });
+    expect(positions[0]).toMatchObject({
+      old_path: "src/old-name.ts", new_path: "src/new-name.ts", old_line: 10, new_line: 11,
+    });
   });
 });
 

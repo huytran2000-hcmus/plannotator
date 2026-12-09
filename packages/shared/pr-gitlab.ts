@@ -154,6 +154,40 @@ export function entryMissingContent(d: GitLabDiffEntry): boolean {
   return false;
 }
 
+/** JSON diff fallback shared by review loading and discussion positioning. */
+async function fetchGlDiffEntries(
+  runtime: PRRuntime,
+  ref: GlMRRef,
+): Promise<{ entries: GitLabDiffEntry[]; overflow: boolean }> {
+  const endpoint = `projects/${encodeProject(ref.projectPath)}/merge_requests/${ref.iid}`;
+  const result = await runtime.runCommand("glab", apiArgs(ref.host, `${endpoint}/diffs?per_page=100`, ["--paginate"]));
+  if (result.exitCode === 0) {
+    return { entries: parsePaginatedArray<GitLabDiffEntry>(result.stdout), overflow: false };
+  }
+  const error = result.stderr.trim() || `exit code ${result.exitCode}`;
+  // GitLab 13 exposes /changes instead of /diffs. Do not hide auth or server failures.
+  if (!isNotFoundCommandFailure(result.stderr)) throw new Error(`diffs: ${error}`);
+  const legacy = await runtime.runCommand("glab", apiArgs(ref.host, `${endpoint}/changes`));
+  if (legacy.exitCode !== 0) {
+    throw new Error(`diffs: ${error}; changes: ${legacy.stderr.trim() || `exit code ${legacy.exitCode}`}`);
+  }
+  let body: { changes?: unknown; overflow?: unknown };
+  try {
+    body = JSON.parse(legacy.stdout);
+    if (!body || !Array.isArray(body.changes) || body.changes.some((entry) =>
+      !entry || typeof entry.diff !== "string" ||
+      typeof entry.old_path !== "string" || typeof entry.new_path !== "string" ||
+      typeof entry.new_file !== "boolean" || typeof entry.deleted_file !== "boolean" ||
+      typeof entry.renamed_file !== "boolean"
+    ) || (body.overflow !== undefined && typeof body.overflow !== "boolean")) {
+      throw new Error("invalid changes response");
+    }
+  } catch {
+    throw new Error(`diffs: ${error}; changes: invalid changes response`);
+  }
+  return { entries: body.changes as GitLabDiffEntry[], overflow: body.overflow === true };
+}
+
 export async function fetchGlMR(
   runtime: PRRuntime,
   ref: GlMRRef,
@@ -182,16 +216,15 @@ export async function fetchGlMR(
   if (diffResult.exitCode === 0 && diffResult.stdout.trim()) {
     rawPatch = diffResult.stdout;
   } else {
-    const fallback = await runtime.runCommand(
-      "glab",
-      apiArgs(ref.host, `projects/${encoded}/merge_requests/${ref.iid}/diffs?per_page=100`, ["--paginate"]),
-    );
-    if (fallback.exitCode !== 0) {
+    let fallback: Awaited<ReturnType<typeof fetchGlDiffEntries>>;
+    try {
+      fallback = await fetchGlDiffEntries(runtime, ref);
+    } catch (error) {
       const rawErr = diffResult.stderr.trim() || `exit code ${diffResult.exitCode}`;
-      const fbErr = fallback.stderr.trim() || `exit code ${fallback.exitCode}`;
-      throw new Error(`Failed to fetch MR diff (raw_diffs: ${rawErr}; diffs: ${fbErr}).`);
+      throw new Error(`Failed to fetch MR diff (raw_diffs: ${rawErr}; ${error instanceof Error ? error.message : String(error)}).`);
     }
-    const entries = parsePaginatedArray<GitLabDiffEntry>(fallback.stdout);
+    const { entries, overflow } = fallback;
+    patchIncomplete = overflow;
     rawPatch = reconstructPatch(entries);
     if (!rawPatch.trim()) {
       throw new Error(
@@ -797,11 +830,8 @@ async function readGlPositionFiles(runtime: PRRuntime, ref: GlMRRef): Promise<Ma
     if (raw.exitCode === 0 && raw.stdout.trim()) {
       patch = raw.stdout;
     } else {
-      const json = await runtime.runCommand(
-        "glab",
-        apiArgs(ref.host, `projects/${encoded}/merge_requests/${ref.iid}/diffs?per_page=100`, ["--paginate"]),
-      );
-      if (json.exitCode === 0 && json.stdout.trim()) patch = reconstructPatch(parsePaginatedArray<GitLabDiffEntry>(json.stdout));
+      const { entries } = await fetchGlDiffEntries(runtime, ref);
+      patch = reconstructPatch(entries);
     }
   } catch {
     return null;
